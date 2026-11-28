@@ -124,6 +124,15 @@ func run(ctx context.Context, client *flags.Client, store *flags.Store, statePat
 	if !ok {
 		r = flags.Rollout{DraftID: draftID, FlagName: flags.FlagName(draftID)}
 	}
+	if r.ExperimentID != 0 && r.ExperimentID != prov.Experiment.ID {
+		// A versioned successor experiment (the predecessor completed and is
+		// immutable history) starts a fresh measurement era: prior rows and
+		// counts belong to the old experiment and must not dedup or inflate
+		// the new one.
+		log.Printf("experiment %d superseded by %d — resetting local measurement state", r.ExperimentID, prov.Experiment.ID)
+		r.Rows = nil
+		r.Summary = flags.ReplaySummary{}
+	}
 	r.Status = flags.StatusRunning
 	r.FeatureID, r.VariantID, r.ExperimentID = prov.Feature.ID, prov.Variant.ID, prov.Experiment.ID
 	r.AgreementMetricID, r.ViolationMetricID = prov.AgreementMetricID, prov.ViolationMetricID

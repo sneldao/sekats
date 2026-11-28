@@ -102,6 +102,9 @@ func (c Config) Configured() bool {
 	return c.ManagementToken != "" && c.EnvironmentKey != "" && c.ServerEnvironmentKey != "" && c.ProjectID > 0
 }
 
+// Configured reports whether the client has the credentials needed for live calls.
+func (c *Client) Configured() bool { return c != nil && c.cfg.Configured() }
+
 // Client is a small REST client for the exact API surface sekats needs.
 type Client struct {
 	cfg Config
@@ -397,8 +400,7 @@ func (c *Client) findExperiment(ctx context.Context, name string) (*Experiment, 
 	return nil, nil
 }
 
-func (c *Client) createExperiment(ctx context.Context, draft engine.Draft, featureID, variantID, agreementMetricID, violationMetricID int) (*Experiment, error) {
-	name := experimentName(draft.ID)
+func (c *Client) createExperiment(ctx context.Context, draft engine.Draft, name string, featureID, variantID, agreementMetricID, violationMetricID int) (*Experiment, error) {
 	hypothesis := fmt.Sprintf("The candidate policy line (%s) will increase human-verdict alignment without increasing policy-as-AC violations compared with control.", draft.Rule)
 	body := map[string]any{
 		"feature": featureID, "name": name, "hypothesis": hypothesis,
@@ -480,8 +482,31 @@ func (c *Client) ProvisionExperiment(ctx context.Context, draft engine.Draft) (*
 	if err != nil {
 		return nil, err
 	}
+	// A completed experiment is immutable history. Re-measurement — for
+	// example when a better-labelled cohort arrives — provisions a versioned
+	// successor experiment on the same flag rather than reusing or mutating
+	// the concluded one.
+	for experiment != nil && strings.ToLower(experiment.Status) == "completed" {
+		for n := 2; ; n++ {
+			vname := fmt.Sprintf("%s-v%d", experimentName(draft.ID), n)
+			ex, err := c.findExperiment(ctx, vname)
+			if err != nil {
+				return nil, err
+			}
+			if ex == nil {
+				name = vname
+				experiment = nil
+				break
+			}
+			experiment = ex
+			if strings.ToLower(ex.Status) != "completed" {
+				break
+			}
+		}
+		break
+	}
 	if experiment == nil {
-		experiment, err = c.createExperiment(ctx, draft, feature.ID, variant.ID, agreement.ID, violations.ID)
+		experiment, err = c.createExperiment(ctx, draft, name, feature.ID, variant.ID, agreement.ID, violations.ID)
 		if err != nil {
 			return nil, err
 		}

@@ -1066,7 +1066,7 @@ func (a *app) handlePromotions(w http.ResponseWriter, r *http.Request) {
 // candidate variant opens the gate, anything else closes it. Evaluation
 // failure closes the gate — a rollout gate must fail closed, never open.
 func (a *app) patchGateOpen(ctx context.Context, draftID string) (bool, string) {
-	if a.rollouts == nil || a.flagger == nil {
+	if a.rollouts == nil || !a.flagger.Configured() {
 		return true, ""
 	}
 	r, ok := a.rollouts.Get(draftID)
