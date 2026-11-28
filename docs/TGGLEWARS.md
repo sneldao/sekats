@@ -11,29 +11,34 @@ Sekats exists because the poker agent's self-improvement loop is broken: **6,243
 
 **The pitch:** wire Flagsmith in as the rollout layer between "human approves a policy draft" and "the policy patch earns full application." An approved draft is measured behind a multivariate flag at partial rollout, not treated as proven wholesale — and Flagsmith Experimentation measures whether it actually helped before it earns full rollout. Flags stop being decoration: they are the mechanism that turns a broken binary loop into a graduated one.
 
-## Implementation status — 2026-11-26
+## Implementation status — 2026-11-28 (updated)
 
 Implemented in the consolidated hackathon integration:
 
-- `internal/flags` REST client for the Management API, Edge identity evaluation, Events API ingestion, and results reads.
+- `internal/flags` REST client for the Management API, Edge identity evaluation, Events API ingestion (chunked batches), results reads, and experiment completion with a rollout decision (`POST .../experiments/<id>/complete/` with `rollout_decision: "variant"`).
 - Human approval (local or wallet-signed) provisions the managed warehouse, flag, keyed candidate variant, metrics, and experiment, then starts the experiment.
-- Deterministic `decision-<id>` replay over human-labelled queue rows. Pending rows are excluded; off-pattern rows keep control behaviour in both arms; remote evaluation failures are explicit control fallback.
-- `$flag_exposure`, mean human-verdict alignment, and summed policy-violation events; durable local rollout evidence in `flagsmith_rollouts.json`; promotion-card and home-surface rendering.
-- Retry behaviour that accounts for asynchronous edge/warehouse propagation: zero-exposure retries replay again; once exposures are accepted, retry refreshes results instead of duplicating conversions.
-- `go vet ./...` and `go test ./...` pass, including a mocked end-to-end provisioning/replay test.
+- Deterministic `decision-<id>` replay over human-labelled queue rows (concurrent edge evaluation, order-preserving rows). Pending rows are excluded; off-pattern rows keep control behaviour in both arms; remote evaluation failures are explicit control fallback. Cohort-extension dedup: previously sent identities are re-counted locally but their events are not re-sent.
+- **Labelled simulated cohort** (`flags.SimulateInputs`): deterministic `sim-NNNNNN` identities replicating the adjudicated rows, replayed via **Run simulated cohort** or the agent loop to cross Flagsmith's 50-identities-per-variant inference floor. Simulated rows are labelled "simulated" in the UI, event metadata and demo — the hackathon rules explicitly allow simulated traffic.
+- **Experiment agent loop** (`SEKATS_AGENT_LOOP`, tick `SEKATS_AGENT_TICK_SECONDS`): with Flagsmith configured, a background loop provisions approved drafts, replays labelled + simulated traffic, polls warehouse results, and moves a rollout to `winner_pending_approval` with a written proposal when every gate passes. The agent proposes; it never ships.
+- **Ship the winner (Round 04)** — human gate 2: the **Ship winner** button (or `flagctl ship`) completes the experiment with `rollout_decision=variant`, setting the candidate to 100% on the same flag and removing the experiment's split override. Ship refuses unless all gates pass on measured data: per-arm inference floor, candidate win probability ≥ `FLAGSMITH_WIN_THRESHOLD_PCT` (default 95, Flagsmith's own bar), SRM not alarming (p < 0.001 blocks), and the policy-violation guardrail not worse than control.
+- `$flag_exposure`, mean human-verdict alignment, and summed policy-violation events; durable local rollout evidence in `flagsmith_rollouts.json`; promotion-card and home-surface rendering of status, win probability, proposal and shipped state.
+- **Standalone `flagctl` CLI** (`cmd/flagctl`): the same provision → replay → simulate → poll → propose → ship loop on any labelled decision JSONL, for teams without the poker fixtures (`go build ./cmd/flagctl`).
+- `go vet ./...` and `go test ./...` pass, including a mocked end-to-end test that drives approve → simulate → winner proposal → refused ship without a win → human ship → `complete/` called with the rollout decision.
 
-**Live Cloud validation — 2026-11-26:** the approved `flop-bet-to-check` fixture provisioned successfully in Flagsmith Cloud: managed warehouse connection, multivariate flag `sekats_policy_flop_bet_to_check`, keyed candidate variant, two metrics, and running experiment `sekats-flop-bet-to-check` (id 638). Edge evaluation returned experiment enrolment for deterministic decision identities; the canonical client key correctly did not reveal the server-key-only flag while the `ser.` key did. The Events API accepted three exposures plus three alignment events (six total warehouse events), and replay produced control 0/1 aligned versus candidate 2/2 aligned with zero violations. Warehouse results are intentionally still pending/inconclusive because the fixture is far below the 50-identities-per-variant inference floor; no significance is claimed. The public console deployment is still the pre-Flagsmith build. Required credentials are documented in `README.md`; use the git-ignored `data/state/flagsmith.env`, never commit them.
+**Live Cloud validation — 2026-11-26:** the approved `flop-bet-to-check` fixture provisioned successfully in Flagsmith Cloud: managed warehouse connection, multivariate flag `sekats_policy_flop_bet_to_check`, keyed candidate variant, two metrics, and running experiment `sekats-flop-bet-to-check` (id 638). Edge evaluation returned experiment enrolment for deterministic decision identities; the canonical client key correctly did not reveal the server-key-only flag while the `ser.` key did. The Events API accepted three exposures plus three alignment events (six total warehouse events), and replay produced control 0/1 aligned versus candidate 2/2 aligned with zero violations. Required credentials are documented in `README.md`; use the git-ignored `data/state/flagsmith.env`, never commit them.
 
-**Deliberately not implemented:** a win does not automatically roll the candidate to 100%, complete the experiment, retire the draft, or apply the patch. This slice stops at evidence; the operator downloads/applies the patch externally. Automating experiment completion or full rollout is a stretch goal, not part of the committed implementation.
+**Live Cloud validation — 2026-11-28 (full loop, disposable experiments):** via `flagctl` against Flagsmith Cloud project 56530: experiment 1705 (`sekats-tgglewars-livecheck2`) provisioned, 625 identities replayed (600 labelled simulated + 25 labelled), 328 control / 297 candidate enrolled; warehouse inference returned **candidate chance-to-win 99.9%** (control 71/328 vs candidate 107/297 aligned, SRM null); `flagctl ship` completed the experiment — API read-back shows `status: completed, rollout_decision: variant, rollout_variant: 38648` — and edge evaluation now serves `candidate` to every identity on `sekats_policy_tgglewars_livecheck2`. A second disposable experiment (1700) confirmed the honest floor: with a control arm at 0 conversions Flagsmith returns no inference (its engine requires a positive control mean), so no win probability and no ship is possible until the adjudicated cohort contains both outcomes. The public console deployment is still the pre-Flagsmith build.
+
+**Deliberately not implemented:** a win never rolls the candidate to 100% by itself. The agent measures and proposes; only a human (UI button or explicit `flagctl ship`) completes the experiment. The patch is still downloaded/applied externally.
 
 ## Why this is a strong Track 02 entry
 
 Judging criteria for Track 02, mapped:
 
-- **Flagsmith CLI, API or MCP server** — the entry uses the Management API, Edge evaluation API, Events API, and experiment results API. The MCP server is intentionally not the lifecycle path because it cannot start experiments.
-- **Saves real time** — today every one of the 6,237 unpromoted suggestions is dead work; a graduated rollout path makes more of the pipeline's output usable, because the cost of a wrong "accept" drops.
-- **A human approves changes** — already sekats' core philosophy. Flagsmith adds what comes *after* approval: staged rollout and measurement. Human stays on the gate; flags own the gradient.
-- **Clear output** — the quality surface renders the loop's numbers, rollout state, local replay counts, dashboard links, and either win probability or an honest collecting-data state.
+- **Flagsmith CLI, API or MCP server** — the entry uses the Management API (provisioning, results, and experiment completion with a rollout decision), Edge evaluation API, and Events API. The MCP server is intentionally not the lifecycle path because it cannot start or complete experiments. The same surface is packaged as the standalone `flagctl` CLI.
+- **Saves real time** — today every one of the 6,237 unpromoted suggestions is dead work; a graduated rollout path makes more of the pipeline's output usable, because the cost of a wrong "accept" drops. The agent loop removes the manual provision/replay/poll clicking entirely.
+- **A human approves changes** — two explicit gates, nothing else: approve the draft, ship the winner. The agent does everything in between on its own (provision, replay, simulated cohort, poll, propose) and stops at each gate — exactly the track's "what the agent does on its own and where it stops to ask a person". Shipping maps to the track's own example idea, "roll out the winning version after human approval".
+- **Clear output** — the quality surface and promotion card render rollout state, per-variant replay counts, simulated-cohort labelling, win probability, the agent's written proposal, the ship button, and the shipped state with dashboard links; `flagctl` prints the same as plain text.
 
 The demo narrative writes itself: real money, real agent, real broken loop with real numbers — fixed with flags. Very few entries will have a pre-existing, quantified problem statement.
 
@@ -59,9 +64,9 @@ deterministic replay sends exposure/conversion events → evidence informs the o
 
 ### Experiment endgame
 
-Flagsmith Experimentation's Bayesian engine reports win probability per variant once its data floor is met (currently at least 50 exposed identities per variant, with further statistical edge cases). The committed UI reports that probability when available and otherwise says data is still being collected. It does **not** fabricate extra traffic or pretend a tiny fixture is significant.
+Flagsmith Experimentation's Bayesian engine reports win probability per variant once its data floor is met (at least 50 exposed identities per variant; relative lift additionally requires a positive control mean, so the adjudicated cohort must contain both outcomes). The UI reports that probability when available and otherwise says data is still being collected. The labelled simulated cohort crosses the floor without fabricating live traffic.
 
-The operational endgame remains human-controlled: inspect local replay rows and warehouse evidence, then apply or retire the patch externally. A future extension can use the experiment completion/rollout API to promote a winning variant or disable a losing one, but that automation is currently out of scope.
+When the win probability clears the ship threshold (95%, Flagsmith's own verdict bar) with SRM clean and the violation guardrail no worse than control, the agent loop marks the rollout `winner_pending_approval` and writes its proposal. A human then clicks **Ship winner** (or runs `flagctl ship`): the experiment is completed with `rollout_decision: "variant"`, the candidate goes to 100% on the same flag, and the patch is applied externally as before. Nothing ships without a human.
 
 ## Scope for a 4-day build
 
@@ -71,13 +76,15 @@ Realistic slice, in order:
 2. ✅ `internal/flags` REST client: remote deterministic identity evaluation, explicit control fallback when Flagsmith is unreachable — the quality layer must never take the agent down.
 3. ✅ Promotion pipeline: approve → create flag + initial rollout via Flagsmith API, surfaced on the draft card.
 4. ✅ Experiment wiring: replayed decision outcomes tagged by variant, fed as events; quality surface shows experiment state and win probability when Flagsmith has enough data.
-5. ✅ Validate the flow against live Flagsmith Cloud, including edge propagation, event acceptance, warehouse refresh, and the honest data-floor state.
-6. ✅ Demo video. “approval is not rollout” (2m31) is rendered, captioned, and hosted as a public GitHub release asset: https://github.com/sneldao/sekats/releases/tag/tgglewars-demo-video — built from real approval, provisioning, replay, dashboard, and warehouse collecting-data evidence captured from a fresh disposable fixture experiment.
+5. ✅ Validate the flow against live Flagsmith Cloud, including edge propagation, event acceptance, warehouse refresh, the honest data-floor state, a real win probability, and a human-gated ship that completes the experiment with the winner as rollout decision.
+6. ✅ Demo video. “rollout is a decision” (2m40), unlisted on YouTube: **https://youtu.be/IWDhhErbneU** (also rendered locally as `videos/sekats-tgglewars/renders/sekats-tgglewars_2026-11-28_14-31-09.mp4`; earlier release asset: https://github.com/sneldao/sekats/releases/tag/tgglewars-demo-video). Built from real approval, provisioning, replay and live Cloud evidence; the ending closes Round 04 with the real measured numbers from disposable experiment 1705: labelled simulated cohort (600) → warehouse 99.9% win probability → agent proposes and stops → human ships winner → `complete/` with `rollout_decision=variant` → candidate at 100% on the flag. Earlier cut (“approval is not rollout”, 2m31, https://youtu.be/tBcYZF7pmno) remains unlisted as well.
+
+**Submission:** registered and submitted on https://www.wemakedevs.org/hackathons/flagsmith (team “papa jams”, solo, Track 02) on 2026-11-28, ahead of the 8 PM IST Nov 29 deadline. Repo: https://github.com/sneldao/sekats.
 
 ## Submission checklist (rules)
 
 - [x] Public GitHub repo with README: setup steps + how Flagsmith is used
-- [x] Short demo video: the broken-loop numbers → approve a draft → flag created → partial rollout → replay/exposure events → warehouse collecting-data state or verdict → human patch decision
+- [x] Short demo video: the broken-loop numbers → approve a draft → flag created → partial rollout → replay/exposure events → simulated cohort → win probability → human ships winner → candidate at 100% → patch decision
 - [ ] Register at wemakedevs.org/hackathons/flagsmith before the deadline (every team member)
 - [ ] Submit before 8 PM IST, Nov 29 — no late submissions
 

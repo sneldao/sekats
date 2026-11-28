@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -558,5 +559,189 @@ func TestApprovalProvisionsFlagsmithRollout(t *testing.T) {
 	}
 	if exposures != len(rollout.Rows) || alignmentEvents != len(rollout.Rows) {
 		t.Fatalf("expected one exposure and one labelled alignment event per replay row: exposures=%d alignment=%d rows=%d events=%d", exposures, alignmentEvents, len(rollout.Rows), len(sentEvents))
+	}
+}
+
+// TestSimulateThenShipClosesTheLoop drives the full Round 01-04 loop against a
+// mocked Flagsmith: approve provisions, simulate crosses the inference floor,
+// the agent proposes a winner, and a human ship click completes the experiment
+// with rollout_decision=variant. A ship without a measured win must be refused.
+func TestSimulateThenShipClosesTheLoop(t *testing.T) {
+	t.Setenv("SEKATS_DB", "off")
+	ad, err := adapters.Get(poker.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var completedBody string
+	completeCalls := 0
+	exposuresSeen := 0
+	featureName := ""
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		path := r.URL.Path
+		switch {
+		case path == "/v1/events":
+			var body struct {
+				Events []flags.Event `json:"events"`
+			}
+			json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			for _, ev := range body.Events {
+				if ev.Event == "$flag_exposure" {
+					exposuresSeen++
+				}
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+			fmt.Fprint(w, `{"accepted":1,"rejected":[]}`)
+		case strings.HasSuffix(path, "/warehouse-connections/"):
+			fmt.Fprint(w, `[{"id":9,"warehouse_type":"flagsmith","status":"active"}]`)
+		case strings.Contains(path, "/features/") && r.Method == http.MethodGet:
+			fmt.Fprint(w, `{"count":0,"results":[]}`)
+		case strings.HasSuffix(path, "/features/") && r.Method == http.MethodPost:
+			var body map[string]any
+			json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			featureName, _ = body["name"].(string)
+			mu.Unlock()
+			fmt.Fprint(w, `{"id":11,"name":"sekats_policy_x","initial_value":"control","default_enabled":true,"multivariate_options":[]}`)
+		case strings.Contains(path, "/mv-options/"):
+			fmt.Fprint(w, `{"id":22,"key":"candidate","type":"unicode","string_value":"candidate","feature":11}`)
+		case strings.Contains(path, "/experiment-metrics/"):
+			fmt.Fprint(w, `{"count":0,"results":[]}`)
+		case strings.Contains(path, "/experiments/") && r.Method == http.MethodGet && !strings.Contains(path, "/results"):
+			fmt.Fprint(w, `{"count":0,"results":[]}`)
+		case strings.HasSuffix(path, "/experiments/") && r.Method == http.MethodPost:
+			fmt.Fprint(w, `{"id":44,"name":"experiment","status":"created"}`)
+		case strings.HasSuffix(path, "/start/"):
+			fmt.Fprint(w, `{}`)
+		case strings.HasSuffix(path, "/complete/"):
+			mu.Lock()
+			completeCalls++
+			raw, _ := io.ReadAll(r.Body)
+			completedBody = string(raw)
+			mu.Unlock()
+			fmt.Fprint(w, `{"id":44,"name":"experiment","status":"completed"}`)
+		case strings.HasSuffix(path, "/results/refresh/"):
+			fmt.Fprint(w, `{}`)
+		case strings.HasSuffix(path, "/results/"):
+			// Like the real warehouse: no inference below the exposure floor;
+			// once the simulated cohort has landed, candidate is clearly ahead.
+			mu.Lock()
+			n := exposuresSeen
+			mu.Unlock()
+			inference := `"inference":null`
+			if n >= 100 {
+				inference = `"inference":{"candidate":{"lift":2.0,"ci_low":1.5,"ci_high":2.6,"chance_to_win":0.982}}`
+			}
+			fmt.Fprintf(w, `{"results":{"as_of":"2026-11-28T12:00:00Z","is_final":false,"payload":{"srm_p_value":0.4,"metrics":[{"metric_id":101,"variants":{"control":{"n":%d,"sum":18,"sum_squares":18},"candidate":{"n":%d,"sum":55,"sum_squares":55}},%s}]}}}`, n/2, n/2, inference)
+		case path == "/api/v1/identities/":
+			identifier := r.URL.Query().Get("identifier")
+			variant := flags.Control
+			// deterministic split: every third identity is candidate
+			if strings.HasPrefix(identifier, "sim-") {
+				var n int
+				fmt.Sscanf(identifier, "sim-%d", &n)
+				if n%3 == 0 {
+					variant = flags.Candidate
+				}
+			} else if strings.HasSuffix(identifier, "3") {
+				variant = flags.Candidate
+			}
+			mu.Lock()
+			fname := featureName
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]any{"flags": []map[string]any{{
+				"feature": map[string]any{"id": 11, "name": fname},
+				"enabled": true, "feature_state_value": variant, "variant": variant,
+				"metadata": map[string]any{"experiment": map[string]any{"id": 44, "in_experiment": true}},
+			}}})
+		default:
+			t.Errorf("unexpected Flagsmith request %s %s", r.Method, path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	a := pipelineApp(t, fixtureDir(t), ad)
+	a.flagger = flags.NewClient(flags.Config{
+		APIURL: server.URL, EventsURL: server.URL, EvaluationURL: server.URL, ProjectID: 7,
+		EnvironmentKey: "env", ServerEnvironmentKey: "ser.test", ManagementToken: "token",
+		RolloutPercent: 100, CandidatePercent: 50, SimIdentities: 180, WinThresholdPct: 95,
+	})
+
+	// Stage a draft through real rejections, then approve (gate 1).
+	_, _, _, _, _, queue := a.data.Snapshot()
+	groups := make(map[string][]review.Item)
+	for _, item := range queue.All() {
+		groups[ad.PatternKey(item.Review())] = append(groups[ad.PatternKey(item.Review())], item)
+	}
+	var evidence []review.Item
+	for _, group := range groups {
+		if len(group) >= 3 {
+			evidence = group[:3]
+			break
+		}
+	}
+	if len(evidence) != 3 {
+		t.Fatal("fixture has no repeated pattern")
+	}
+	for _, item := range evidence {
+		request(t, a.handleReviewAction, "POST", fmt.Sprintf("/review/%d/reject", item.DecisionID))
+	}
+	drafts := a.promos.AllDrafts()
+	if len(drafts) != 1 {
+		t.Fatalf("drafts: %+v", drafts)
+	}
+	draftID := drafts[0].ID
+	request(t, a.handlePromotionAction, "POST", "/promotions/"+draftID+"/approve")
+
+	// Gate check: ship before any measured win must be refused.
+	w := httptest.NewRecorder()
+	a.handlePromotionAction(w, httptest.NewRequest(http.MethodPost, "/promotions/"+draftID+"/ship", nil))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("ship without a measured win must be refused, got %d", w.Code)
+	}
+
+	// Agent work: simulated cohort crosses the floor, warehouse reports a win.
+	request(t, a.handlePromotionAction, "POST", "/promotions/"+draftID+"/simulate")
+	ro, ok := a.rollouts.Get(draftID)
+	if !ok {
+		t.Fatal("no rollout")
+	}
+	if ro.Simulated != 180 {
+		t.Fatalf("simulated cohort not recorded: %+v", ro.Summary)
+	}
+	if !ro.FloorMet() {
+		t.Fatalf("floor not met after sim: %+v", ro.Summary.Total)
+	}
+	if ro.Status != flags.StatusWinnerPending || ro.CandidateWinPct < 95 {
+		t.Fatalf("agent should have proposed winner: status=%s win=%.1f", ro.Status, ro.CandidateWinPct)
+	}
+
+	// Gate 2: human ships the winner.
+	request(t, a.handlePromotionAction, "POST", "/promotions/"+draftID+"/ship")
+	ro, _ = a.rollouts.Get(draftID)
+	if ro.Status != flags.StatusShipped || ro.ShippedAt.IsZero() {
+		t.Fatalf("rollout not shipped: %+v", ro)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if completeCalls != 1 || !strings.Contains(completedBody, `"rollout_decision":"variant"`) || !strings.Contains(completedBody, `"rollout_variant":22`) {
+		t.Fatalf("complete endpoint not called with rollout decision: calls=%d body=%s", completeCalls, completedBody)
+	}
+
+	// Card renders the shipped state and the win banner.
+	card := a.card(engine.Draft{ID: draftID, Status: engine.DraftApproved, Rule: "prefer check"})
+	var body strings.Builder
+	if err := a.tmpl.ExecuteTemplate(&body, "promotion-card", card); err != nil {
+		t.Fatal(err)
+	}
+	html := body.String()
+	for _, want := range []string{`data-testid="rollout-shipped"`, "100%", "simulated identities"} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("card missing %q:\n%s", want, html)
+		}
 	}
 }

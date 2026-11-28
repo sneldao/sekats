@@ -78,16 +78,23 @@
 
 {{if .Rollouts}}
 <h2 class="section-title">Graduated rollouts</h2>
+{{if .AgentNote}}<p class="muted" data-testid="agent-note">experiment agent (runs on its own between human gates): {{.AgentNote}}</p>{{end}}
 <section class="grid" data-testid="rollout-surface">
   {{range .Rollouts}}
   <div class="card rollout-card" data-testid="rollout-surface-card">
     <h3>{{.FlagName}}</h3>
-    {{if .CandidateWinOK}}
+    {{if eq .Status "shipped"}}
+    <p class="big-number">100%</p>
+    <p class="muted">candidate shipped on this flag · experiment {{.ExperimentID}} completed by human approval</p>
+    {{else if eq .Status "winner_pending_approval"}}
+    <p class="big-number">{{printf "%.1f" .CandidateWinPct}}%</p>
+    <p class="muted">candidate win probability · floor met, guardrail clean · awaiting human approval to ship</p>
+    {{else if .CandidateWinOK}}
     <p class="big-number">{{printf "%.1f" .CandidateWinPct}}%</p>
     <p class="muted">Flagsmith win probability for the candidate · experiment {{.ExperimentID}}</p>
     {{else if eq .Status "running"}}
     <p class="big-number">{{.Summary.Enrolled}}</p>
-    <p class="muted">evidence decisions enrolled · warehouse significance pending</p>
+    <p class="muted">evidence decisions enrolled{{if .Simulated}} · {{.Simulated}} simulated (labelled){{end}} · warehouse significance pending</p>
     {{else}}
     <p class="big-number">{{.Status}}</p>
     <p class="muted">{{.Error}}</p>

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -175,5 +176,137 @@ func TestResultsParsesWarehouseComputationPayload(t *testing.T) {
 	chance, ok := results.CandidateChanceToWin(101)
 	if !ok || chance != 0.732 {
 		t.Fatalf("candidate chance not decoded: %v %v", chance, ok)
+	}
+}
+
+func TestCompleteExperimentPostsRolloutDecision(t *testing.T) {
+	var gotPath, gotBody string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.Method + " " + r.URL.Path
+		if r.Body != nil {
+			raw, _ := io.ReadAll(r.Body)
+			gotBody = string(raw)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":44,"name":"sekats-draft-1","status":"completed"}`)
+	}))
+	defer server.Close()
+	client := NewClient(Config{APIURL: server.URL, ProjectID: 7, EnvironmentKey: "env", ManagementToken: "secret"})
+	exp, err := client.CompleteExperiment(context.Background(), 44, 22)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "POST /api/v1/environments/env/experiments/44/complete/" {
+		t.Fatalf("wrong complete path: %s", gotPath)
+	}
+	if !strings.Contains(gotBody, `"rollout_decision":"variant"`) || !strings.Contains(gotBody, `"rollout_variant":22`) {
+		t.Fatalf("wrong complete body: %s", gotBody)
+	}
+	if exp.Status != "completed" {
+		t.Fatalf("experiment not completed: %+v", exp)
+	}
+}
+
+func TestSimulateInputsAreDeterministicAndLabelled(t *testing.T) {
+	base := []ReplayInput{
+		{DecisionID: 1, OriginalAction: "bet", CandidateAction: "check", CorrectAction: "check"},
+		{DecisionID: 2, OriginalAction: "bet", CandidateAction: "check", CorrectAction: "bet"},
+		{DecisionID: 3, OriginalAction: "raise", CandidateAction: "call", CorrectAction: "call"},
+	}
+	sim := SimulateInputs(base, 10)
+	if len(sim) != 10 {
+		t.Fatalf("sim len %d", len(sim))
+	}
+	seen := map[string]bool{}
+	for i, in := range sim {
+		if !in.Simulated || in.Identifier == "" || in.DecisionID >= 0 {
+			t.Fatalf("sim row not labelled/synthetic: %+v", in)
+		}
+		if seen[in.Identifier] {
+			t.Fatalf("duplicate sim identifier %s", in.Identifier)
+		}
+		seen[in.Identifier] = true
+		if in.CorrectAction != base[i%3].CorrectAction {
+			t.Fatalf("sim row %d not derived from labelled base", i)
+		}
+	}
+	again := SimulateInputs(base, 10)
+	for i := range sim {
+		if sim[i].Identifier != again[i].Identifier || sim[i].DecisionID != again[i].DecisionID {
+			t.Fatalf("simulation not deterministic at %d", i)
+		}
+	}
+	if got := SimulateInputs(nil, 10); got != nil {
+		t.Fatalf("empty base must yield nil, got %v", got)
+	}
+}
+
+func TestWinAssessmentGates(t *testing.T) {
+	base := Rollout{
+		Status: StatusRunning, CandidateWinOK: true, CandidateWinPct: 97.5,
+		Summary: ReplaySummary{
+			Total:      map[string]int{Control: 60, Candidate: 55},
+			Agree:      map[string]int{Control: 20, Candidate: 50},
+			Violations: map[string]int{Control: 2, Candidate: 1},
+		},
+		Results: &Results{SRMPValue: 0.42, SRMPresent: true, Metrics: []MetricResult{{MetricID: 1, Inference: map[string]*Inference{Candidate: {ChanceToWin: 0.975}}}}},
+	}
+	if win, why := base.WinAssessment(95); !win || why == "" {
+		t.Fatalf("expected win, got %v %q", win, why)
+	}
+	low := base
+	low.CandidateWinPct = 80
+	if win, _ := low.WinAssessment(95); win {
+		t.Fatal("win below threshold must not pass")
+	}
+	noFloor := base
+	noFloor.Summary.Total = map[string]int{Control: 10, Candidate: 8}
+	if win, why := noFloor.WinAssessment(95); win || !strings.Contains(why, "inference floor") {
+		t.Fatalf("below floor must not pass: %v %q", win, why)
+	}
+	srm := base
+	srm.Results = &Results{SRMPValue: 0.0001, SRMPresent: true}
+	if win, why := srm.WinAssessment(95); win || !strings.Contains(why, "SRM") {
+		t.Fatalf("SRM alarm must block: %v %q", win, why)
+	}
+	guard := base
+	guard.Summary.Violations = map[string]int{Control: 0, Candidate: 3}
+	if win, why := guard.WinAssessment(95); win || !strings.Contains(why, "guardrail") {
+		t.Fatalf("guardrail must block: %v %q", win, why)
+	}
+	noInference := base
+	noInference.CandidateWinOK = false
+	if win, _ := noInference.WinAssessment(95); win {
+		t.Fatal("missing warehouse inference must not pass")
+	}
+}
+
+func TestSendEventsChunksLargeBatches(t *testing.T) {
+	var posts int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		posts++
+		var body struct {
+			Events []Event `json:"events"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("bad body: %v", err)
+		}
+		if len(body.Events) > eventBatchSize {
+			t.Errorf("batch too large: %d", len(body.Events))
+		}
+		w.WriteHeader(http.StatusAccepted)
+		fmt.Fprint(w, `{"accepted":1,"rejected":[]}`)
+	}))
+	defer server.Close()
+	client := NewClient(Config{EventsURL: server.URL, EnvironmentKey: "env", ServerEnvironmentKey: "ser"})
+	events := make([]Event, 250)
+	for i := range events {
+		events[i] = Event{Event: "$flag_exposure", Identifier: "sim-x", Timestamp: 1}
+	}
+	if err := client.SendEvents(context.Background(), events); err != nil {
+		t.Fatal(err)
+	}
+	if posts != 3 {
+		t.Fatalf("expected 3 chunked posts, got %d", posts)
 	}
 }

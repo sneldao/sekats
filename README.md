@@ -2,8 +2,9 @@
 
 > **TGGLEWARS (Nov 26–29, 2026):** this repo is the Track 02 entry for the
 > WeMakeDevs × Flagsmith hackathon — plan and implementation status in
-> [`docs/TGGLEWARS.md`](docs/TGGLEWARS.md). Demo video:
-> [“approval is not rollout” (2m31)](https://github.com/sneldao/sekats/releases/tag/tgglewars-demo-video).
+> [`docs/TGGLEWARS.md`](docs/TGGLEWARS.md). Demo video (unlisted):
+> [“rollout is a decision” (2m40)](https://youtu.be/IWDhhErbneU); earlier cut
+> [“approval is not rollout” (2m31)](https://youtu.be/tBcYZF7pmno).
 
 **You can't `assertEquals` an agent.**
 
@@ -194,6 +195,17 @@ needed. Other env vars:
   `edge.api.flagsmith.com`, and event ingestion at `events.api.flagsmith.com`.
   When `FLAGSMITH_API_URL` is overridden, evaluation defaults to the same
   self-hosted service unless `FLAGSMITH_EVALUATION_API_URL` is set separately.
+- `FLAGSMITH_SIM_IDENTITIES` — size of the simulated cohort the experiment agent
+  replays when the labelled cohort is below Flagsmith's inference floor
+  (default `600`, `0` disables). Simulated identities (`sim-NNNNNN`) are
+  deterministic replications of the human-adjudicated rows and are labelled
+  "simulated" in the UI, the event metadata and the demo; they are never
+  presented as live traffic.
+- `FLAGSMITH_WIN_THRESHOLD_PCT` — ship threshold on Flagsmith's candidate
+  chance-to-win, default `95` (Flagsmith's own verdict bar).
+- `SEKATS_AGENT_LOOP` — `on` (default when Flagsmith is configured) runs the
+  experiment agent loop; `off` disables it.
+- `SEKATS_AGENT_TICK_SECONDS` — agent loop interval, default `45`.
 
 ## Flagsmith graduated rollouts
 
@@ -269,14 +281,67 @@ Flagsmith's results-refresh endpoint is asynchronous and currently throttled
 to about one refresh per five minutes, so repeat clicks can honestly return
 the previous computation.
 
+### Closing the loop: simulated cohort, experiment agent, ship the winner
+
+The full hackathon loop (Round 01–04: flag → metric → traffic split → ship the
+winner) is implemented end to end:
+
+1. **Simulated cohort (Round 03).** Flagsmith withholds inference below ~50
+   exposed identities per variant and needs a positive control mean, so the
+   tiny real fixture alone can never produce a verdict. The **Run simulated
+   cohort** button (or the agent loop) replays `FLAGSMITH_SIM_IDENTITIES`
+   deterministic `sim-NNNNNN` identities built from the adjudicated rows —
+   labelled simulation everywhere, which the hackathon rules explicitly allow.
+   Adjudicate more queue rows (a mix of accept/reject) to steer the cohort; the
+   human labels remain the only conversion source.
+2. **Experiment agent.** With Flagsmith configured, a background loop
+   (`SEKATS_AGENT_LOOP`, every `SEKATS_AGENT_TICK_SECONDS`) does everything
+   between the two human gates with no clicks: provision approved drafts,
+   replay labelled + simulated traffic, poll warehouse results, and when
+   every gate passes move the rollout to `winner_pending_approval` with a
+   written proposal. The agent never ships.
+3. **Human gates.** A person approves the draft (gate 1) and clicks
+   **Ship winner** (gate 2). Shipping calls Flagsmith's
+   `POST .../experiments/<id>/complete/` with `rollout_decision: "variant"`
+   and the winning variant id, which sets that variant to 100% on the same
+   flag and retires the experiment's split override — Round 04, "roll the
+   winner out with the same flag". The ship path refuses unless all gates
+   pass: inference floor met per arm, win probability ≥ threshold, SRM not
+   alarming (p < 0.001 blocks), and the violation guardrail not worse than
+   control.
+
+### Standalone: `flagctl` (bring your own agent)
+
+The same loop is packaged as a CLI that works on any labelled decision log,
+not just poker — the engine core (`internal/engine`) is domain-neutral and the
+poker specifics live in one adapter (`internal/adapters/poker`; see
+`docs/ADAPTERS.md` for adding another agent):
+
+```
+go build -o flagctl ./cmd/flagctl
+flagctl run  --draft-id my-change --rule "prefer check here" \
+             --decisions decisions.jsonl --sim 600 --poll 20
+flagctl ship --draft-id my-change     # the human approval gate
+flagctl status --draft-id my-change
+```
+
+`decisions.jsonl` rows: `{"decision_id":26175,"phase":"flop","context_code":"A7o",
+"pot":9,"original_action":"bet","candidate_action":"check","correct_action":"check"}`.
+`run` provisions, replays, simulates, polls and prints the verdict but never
+ships; `ship` re-checks every gate and completes the experiment with the
+winner as the rollout decision. Credentials come from the environment or
+`--env data/state/flagsmith.env`.
+
 At the time of writing Flagsmith Cloud's free tier includes 50,000 requests
 per month and up to 100,000 users in experiments, but experimentation is beta,
 so check the current plan limits before a production-size replay. Flagsmith
 also withholds inference below its data floor (currently at least 50 exposed
 identities per variant; relative lift additionally requires a positive control
 mean, and occurrence metrics have their own conversion minimums). A tiny
-three-verdict fixture should honestly say "collecting data"; do not fabricate
-extra traffic to force a win probability.
+three-verdict fixture alone honestly says "collecting data"; the labelled
+simulated cohort exists to cross that floor without pretending real traffic
+exists — and a cohort where control never converts still gets no win
+probability, by Flagsmith's own rules.
 
 Retrospective human-verdict alignment is a validation signal, not proof of poker
 profitability or downstream safety. The policy-violation metric is the

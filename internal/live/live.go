@@ -25,6 +25,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"strconv"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -235,6 +236,16 @@ func loadQuality(db *sql.DB, q *store.QualityStats) error {
 		return err
 	}
 
+	// The review cohort orders rows matching the dominant disagreement
+	// pattern (flop bet-to-check) first because that is where adjudication
+	// carries the active experiment's signal, then fills with the most
+	// recent remaining disagreements. SEKATS_REVIEW_LIMIT widens the cohort
+	// for experiment-scale replays; the default preserves the original
+	// 25-row sample.
+	limit := 25
+	if v, err := strconv.Atoi(os.Getenv("SEKATS_REVIEW_LIMIT")); err == nil && v > 0 {
+		limit = v
+	}
 	rows, err = db.Query(`
 		SELECT od.action, lr.action, od.hand_code, od.street, od.pot,
 		       COALESCE(lr.response_text, ''), od.id
@@ -243,8 +254,9 @@ func loadQuality(db *sql.DB, q *store.QualityStats) error {
 		WHERE lr.decision_id IS NOT NULL
 		  AND COALESCE(lr.error, '') = ''
 		  AND od.action != lr.action
-		ORDER BY lr.id DESC
-		LIMIT 25`)
+		ORDER BY CASE WHEN od.street = 'Flop' AND od.action = 'bet' AND lr.action = 'check' THEN 0 ELSE 1 END,
+		         lr.id DESC
+		LIMIT ?`, limit)
 	if err != nil {
 		return err
 	}

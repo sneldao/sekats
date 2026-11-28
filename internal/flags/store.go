@@ -15,6 +15,12 @@ const (
 	StatusError         = "error"
 	StatusRunning       = "running"
 	StatusPaused        = "paused"
+	// StatusWinnerPending means the experiment agent has measured a winner
+	// above the ship threshold with guardrails clean and is holding for the
+	// human approval gate. StatusShipped means a human approved and the
+	// candidate variant was rolled to 100% on the same flag.
+	StatusWinnerPending = "winner_pending_approval"
+	StatusShipped       = "shipped"
 )
 
 // Rollout is sekats' durable local projection of a Flagsmith experiment. It
@@ -38,6 +44,9 @@ type Rollout struct {
 	Results           *Results      `json:"results,omitempty"`
 	CandidateWinPct   float64       `json:"candidate_win_pct,omitempty"`
 	CandidateWinOK    bool          `json:"candidate_win_ok,omitempty"`
+	Simulated         int           `json:"simulated,omitempty"` // simulated identities replayed (labelled simulation, never live traffic)
+	Proposal          string        `json:"proposal,omitempty"`  // agent's win assessment / ship proposal awaiting human approval
+	ShippedAt         time.Time     `json:"shipped_at,omitempty"`
 	CreatedAt         time.Time     `json:"created_at"`
 	UpdatedAt         time.Time     `json:"updated_at"`
 }
@@ -71,6 +80,30 @@ func emptySummary() ReplaySummary {
 		Agree:      map[string]int{Control: 0, Candidate: 0},
 		Violations: map[string]int{Control: 0, Candidate: 0},
 		Total:      map[string]int{Control: 0, Candidate: 0},
+	}
+}
+
+// Merge adds another replay batch's counts into this summary (used when a
+// simulated cohort is replayed on top of the real labelled rows).
+func (s *ReplaySummary) Merge(o ReplaySummary) {
+	if s.Agree == nil || s.Violations == nil || s.Total == nil {
+		*s = emptySummary()
+	}
+	s.Replayed += o.Replayed
+	s.Enrolled += o.Enrolled
+	s.ExposureSent += o.ExposureSent
+	s.Errors += o.Errors
+	for k, v := range o.Total {
+		s.Total[k] += v
+	}
+	for k, v := range o.Agree {
+		s.Agree[k] += v
+	}
+	for k, v := range o.Violations {
+		s.Violations[k] += v
+	}
+	if o.LastReplayAt.After(s.LastReplayAt) {
+		s.LastReplayAt = o.LastReplayAt
 	}
 }
 

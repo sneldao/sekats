@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sneldao/sekats/internal/engine"
@@ -13,9 +14,13 @@ import (
 // ReplayInput is the adapter-neutral evidence needed to shadow one historical
 // decision under the original or candidate action. CorrectAction is the
 // human-adjudicated action; empty means the row is unlabelled and must not be
-// counted as a conversion either way.
+// counted as a conversion either way. Identifier overrides the default
+// decision-<id> identity (used for simulated cohort members); Simulated marks
+// rows that are labelled simulation, never live traffic.
 type ReplayInput struct {
 	DecisionID      int64
+	Identifier      string
+	Simulated       bool
 	Phase           string
 	ContextCode     string
 	Pot             float64
@@ -24,28 +29,67 @@ type ReplayInput struct {
 	CorrectAction   string
 }
 
+func identifierOf(in ReplayInput) string {
+	if in.Identifier != "" {
+		return in.Identifier
+	}
+	return identityFor(in.DecisionID)
+}
+
 // RunReplay evaluates stable decision identities in Flagsmith, applies only
 // the assigned variant's action to immutable history, and sends exposures plus
 // human-verdict alignment and violation events. A failed or unenrolled remote evaluation never fabricates
 // candidate behaviour: it falls back to control and records why.
 func (c *Client) RunReplay(ctx context.Context, r Rollout, inputs []ReplayInput, policy *engine.PolicyDoc, rules []engine.Rule) (ReplaySummary, []ReplayRow, error) {
+	return c.RunReplayEx(ctx, r, inputs, policy, rules, nil)
+}
+
+// RunReplayEx is RunReplay with cohort-extension dedup: identities in
+// sentBefore are still evaluated and counted in the summary rows, but their
+// events are not re-sent, so extending a cohort never double-counts
+// conversions in the warehouse. Pass only identities confirmed sent in a
+// previously successful batch.
+func (c *Client) RunReplayEx(ctx context.Context, r Rollout, inputs []ReplayInput, policy *engine.PolicyDoc, rules []engine.Rule, sentBefore map[int64]bool) (ReplaySummary, []ReplayRow, error) {
 	summary := emptySummary()
-	rows := make([]ReplayRow, 0, len(inputs))
+	rows := make([]ReplayRow, len(inputs))
 	events := make([]Event, 0, len(inputs)*3)
 	now := time.Now().UnixMilli()
 	exposures := 0
 
-	for _, input := range inputs {
-		identifier := identityFor(input.DecisionID)
-		evaluation, err := c.Evaluate(ctx, r.FlagName, identifier)
+	// Evaluate identities concurrently (a simulated cohort can be hundreds of
+	// edge calls) but build rows in input order so replays stay deterministic.
+	evals := make([]Evaluation, len(inputs))
+	errs := make([]error, len(inputs))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i := range inputs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			evals[i], errs[i] = c.Evaluate(ctx, r.FlagName, identifierOf(inputs[i]))
+		}(i)
+	}
+	wg.Wait()
+
+	for i, input := range inputs {
+		identifier := identifierOf(input)
+		evaluation, err := evals[i], errs[i]
 		row := ReplayRow{
 			DecisionID: input.DecisionID,
 			Identifier: identifier,
 			Variant:    Control,
 			Source:     "remote",
 		}
+		if input.Simulated {
+			row.Source = "simulated"
+		}
 		if err != nil {
 			row.Source = "control_fallback"
+			if input.Simulated {
+				row.Source = "simulated_control_fallback"
+			}
 			row.Error = err.Error()
 			summary.Errors++
 		} else {
@@ -74,7 +118,7 @@ func (c *Client) RunReplay(ctx context.Context, r Rollout, inputs []ReplayInput,
 		}
 		report := engine.RunRules(rules, policy, []engine.Decision{decision})
 		row.Violations = len(report.Violations)
-		rows = append(rows, row)
+		rows[i] = row
 		summary.Replayed++
 
 		if !row.Enrolled {
@@ -92,9 +136,16 @@ func (c *Client) RunReplay(ctx context.Context, r Rollout, inputs []ReplayInput,
 		}
 		summary.Violations[variant] += row.Violations
 
+		if sentBefore[input.DecisionID] {
+			continue
+		}
+		source := "shadow_replay"
+		if input.Simulated {
+			source = "simulated_replay"
+		}
 		metadata := map[string]any{
 			"experiment_id": r.ExperimentID, "draft_id": r.DraftID,
-			"decision_id": input.DecisionID, "source": "shadow_replay",
+			"decision_id": input.DecisionID, "source": source,
 		}
 		traits := map[string]any{"phase": input.Phase, "context": input.ContextCode}
 		events = append(events, Event{

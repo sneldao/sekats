@@ -69,7 +69,10 @@ type app struct {
 	enricher         *enrich.Client
 	juryWatcher      *jury.Watcher
 	approvalMu       sync.Mutex // serialize approval/discard/relay transitions
-	policyFile       string     // operator-configured resulting policy, never a client path
+	agentMu          sync.Mutex // serializes the experiment-agent loop against itself
+	agentLastRun     time.Time
+	agentNote        string // last experiment-agent pass summary, rendered on the home surface
+	policyFile       string // operator-configured resulting policy, never a client path
 }
 
 // dataSource is the current view over the agent's data. In live mode the
@@ -164,6 +167,16 @@ func main() {
 	}
 	if err := a.rollouts.Load(); err != nil {
 		log.Printf("loading flagsmith rollout state: %v", err)
+	}
+	if a.flagger.Config().Configured() && envOr("SEKATS_AGENT_LOOP", "on") != "off" {
+		tick := 45 * time.Second
+		if v := os.Getenv("SEKATS_AGENT_TICK_SECONDS"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n >= 5 {
+				tick = time.Duration(n) * time.Second
+			}
+		}
+		go a.experimentAgentLoop(tick)
+		log.Printf("experiment agent loop: on (tick %s) — provisions, replays, polls, proposes; humans approve drafts and ship winners", tick)
 	}
 	if err := a.attests.Load(); err != nil {
 		log.Printf("loading attestations: %v", err)
@@ -393,6 +406,7 @@ func (a *app) handleHome(w http.ResponseWriter, r *http.Request) {
 		Agent      string
 		WalletInfo enrich.Result
 		Rollouts   []flags.Rollout
+		AgentNote  string
 		Promotions struct {
 			Staged   int
 			Approved int
@@ -406,6 +420,7 @@ func (a *app) handleHome(w http.ResponseWriter, r *http.Request) {
 		Agent:      agentName(a.adapter),
 		WalletInfo: agentLabels,
 		Rollouts:   a.allRollouts(),
+		AgentNote:  a.agentNote,
 		Promotions: struct {
 			Staged   int
 			Approved int
@@ -675,6 +690,13 @@ func (a *app) provisionRollout(ctx context.Context, d engine.Draft, force bool) 
 		r = flags.Rollout{DraftID: d.ID, FlagName: flags.FlagName(d.ID)}
 	}
 	if r.Status == flags.StatusRunning && len(r.Rows) > 0 && !(force && r.Summary.ExposureSent == 0) {
+		if force && r.Summary.ExposureSent > 0 && a.cohortGrew(d, r) {
+			// The adjudicated cohort gained rows since the last batch. Re-replay
+			// with dedup: previously exposed identities are evaluated and counted
+			// locally but their events are not re-sent, so conversions never
+			// double-count in the warehouse.
+			a.replayRollout(ctx, d, &r)
+		}
 		a.refreshRolloutResults(ctx, &r)
 		if err := a.rollouts.Put(r); err != nil {
 			log.Printf("persist rollout %s: %v", d.ID, err)
@@ -724,6 +746,21 @@ func (a *app) provisionRollout(ctx context.Context, d engine.Draft, force bool) 
 	}
 }
 
+// cohortGrew reports whether the adjudicated replay cohort now covers
+// decision rows the rollout's previous batches never evaluated.
+func (a *app) cohortGrew(d engine.Draft, r flags.Rollout) bool {
+	covered := make(map[int64]bool, len(r.Rows))
+	for _, row := range r.Rows {
+		covered[row.DecisionID] = true
+	}
+	for _, in := range a.replayInputs(d) {
+		if !covered[in.DecisionID] {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) replayRollout(ctx context.Context, d engine.Draft, r *flags.Rollout) {
 	pol, err := a.adapter.LoadPolicy(filepath.Join(a.dataDir, a.adapter.PolicyFile()))
 	if err != nil {
@@ -735,8 +772,18 @@ func (a *app) replayRollout(ctx context.Context, d engine.Draft, r *flags.Rollou
 		r.Error = "load rules for replay: " + err.Error()
 		return
 	}
-	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	summary, rows, err := a.flagger.RunReplay(runCtx, *r, a.replayInputs(d), pol, rules)
+	sentBefore := map[int64]bool{}
+	if r.Summary.ExposureSent > 0 {
+		// Only treat identities as sent when a batch previously succeeded;
+		// otherwise a failed send would silently drop them forever.
+		for _, row := range r.Rows {
+			if row.Enrolled {
+				sentBefore[row.DecisionID] = true
+			}
+		}
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	summary, rows, err := a.flagger.RunReplayEx(runCtx, *r, a.replayInputs(d), pol, rules, sentBefore)
 	cancel()
 	r.Summary, r.Rows = summary, rows
 	if err != nil {
@@ -763,6 +810,115 @@ func (a *app) refreshRolloutResults(ctx context.Context, r *flags.Rollout) {
 			r.CandidateWinPct = 0
 			r.CandidateWinOK = false
 		}
+	}
+}
+
+// runSimulatedRollout replays a deterministic simulated cohort (labelled
+// simulation, never live traffic) on top of the real labelled rows so the
+// experiment crosses Flagsmith's inference floor. The hackathon rules allow
+// simulated traffic; the cohort is built from the adjudicated rows themselves
+// so every simulated conversion is traceable to a human verdict pattern.
+func (a *app) runSimulatedRollout(ctx context.Context, d engine.Draft, r *flags.Rollout) {
+	base := a.replayInputs(d)
+	if len(base) == 0 {
+		r.Error = "no labelled rows to simulate from — adjudicate queue rows first"
+		return
+	}
+	n := a.flagger.Config().SimIdentities
+	inputs := flags.SimulateInputs(base, n)
+	if len(inputs) == 0 {
+		r.Error = "simulated cohort disabled (FLAGSMITH_SIM_IDENTITIES=0)"
+		return
+	}
+	pol, err := a.adapter.LoadPolicy(filepath.Join(a.dataDir, a.adapter.PolicyFile()))
+	if err != nil {
+		r.Error = "load policy for simulated replay: " + err.Error()
+		return
+	}
+	rules, err := engine.LoadRules(filepath.Join(a.dataDir, a.adapter.RulesFile()))
+	if err != nil {
+		r.Error = "load rules for simulated replay: " + err.Error()
+		return
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
+	summary, rows, err := a.flagger.RunReplay(runCtx, *r, inputs, pol, rules)
+	cancel()
+	if err != nil {
+		r.Error = err.Error()
+		log.Printf("flagsmith simulated replay %s: %v", d.ID, err)
+		return
+	}
+	r.Rows = append(r.Rows, rows...)
+	r.Summary.Merge(summary)
+	r.Simulated += len(inputs)
+	log.Printf("flagsmith simulated replay %s: %d identities, %d enrolled (%d control / %d candidate), %d exposures sent",
+		d.ID, summary.Replayed, summary.Enrolled, summary.Total[flags.Control], summary.Total[flags.Candidate], summary.ExposureSent)
+}
+
+// assessWin refreshes warehouse results and, when every gate passes (floor,
+// win threshold, SRM, violation guardrail), moves the rollout to
+// winner_pending_approval with the agent's proposal. The agent proposes; a
+// human ships. Returns the proposal text ("" when no win).
+func (a *app) assessWin(ctx context.Context, r *flags.Rollout) string {
+	a.refreshRolloutResults(ctx, r)
+	if r.Status != flags.StatusRunning {
+		return ""
+	}
+	win, why := r.WinAssessment(a.flagger.Config().WinThresholdPct)
+	if !win {
+		return ""
+	}
+	r.Status = flags.StatusWinnerPending
+	r.Proposal = why
+	return why
+}
+
+// experimentAgentLoop is the autonomous operator between the two human gates
+// (draft approval, winner rollout). Each pass it provisions approved drafts,
+// replays labelled + simulated traffic, refreshes warehouse results, and
+// proposes a winner — it never ships on its own.
+func (a *app) experimentAgentLoop(tick time.Duration) {
+	for {
+		a.agentPass(context.Background())
+		time.Sleep(tick)
+	}
+}
+
+func (a *app) agentPass(ctx context.Context) {
+	if a.flagger == nil || !a.flagger.Config().Configured() {
+		return
+	}
+	a.agentMu.Lock()
+	defer a.agentMu.Unlock()
+	notes := []string{}
+	for _, d := range a.promos.AllDrafts() {
+		if d.Status != engine.DraftApproved {
+			continue
+		}
+		r, _ := a.rollouts.Get(d.ID)
+		if r.Status == flags.StatusShipped {
+			continue
+		}
+		a.provisionRollout(ctx, d, false)
+		r, _ = a.rollouts.Get(d.ID)
+		if r.Status != flags.StatusRunning {
+			continue
+		}
+		if !r.FloorMet() && r.Simulated == 0 && a.flagger.Config().SimIdentities > 0 {
+			a.runSimulatedRollout(ctx, d, &r)
+			notes = append(notes, fmt.Sprintf("%s: replayed %d simulated identities (labelled simulation)", d.ID, a.flagger.Config().SimIdentities))
+		}
+		if why := a.assessWin(ctx, &r); why != "" {
+			notes = append(notes, fmt.Sprintf("%s: WINNER READY — %s — holding for human approval to ship 100%%", d.ID, why))
+		}
+		if err := a.rollouts.Put(r); err != nil {
+			log.Printf("persist rollout %s: %v", d.ID, err)
+		}
+	}
+	a.agentLastRun = time.Now().UTC()
+	a.agentNote = strings.Join(notes, "; ")
+	if a.agentNote != "" {
+		log.Printf("experiment-agent: %s", a.agentNote)
 	}
 }
 
@@ -984,6 +1140,60 @@ func (a *app) handlePromotionAction(w http.ResponseWriter, r *http.Request) {
 			err = fmt.Errorf("draft %s is not approved", id)
 		} else {
 			a.provisionRollout(r.Context(), d, true)
+		}
+	case "simulate":
+		var ok bool
+		d, ok = a.promos.Draft(id)
+		if !ok || d.Status != engine.DraftApproved {
+			err = fmt.Errorf("draft %s is not approved", id)
+		} else {
+			ro, _ := a.rollouts.Get(id)
+			if ro.Status != flags.StatusRunning {
+				a.provisionRollout(r.Context(), d, false)
+				ro, _ = a.rollouts.Get(id)
+			}
+			if ro.Status == flags.StatusRunning {
+				a.runSimulatedRollout(r.Context(), d, &ro)
+				a.assessWin(r.Context(), &ro)
+				if err := a.rollouts.Put(ro); err != nil {
+					log.Printf("persist rollout %s: %v", id, err)
+				}
+			} else {
+				err = fmt.Errorf("rollout for %s is %s, not running", id, ro.Status)
+			}
+		}
+	case "ship":
+		// The human approval gate for Round 04: this click is the approval.
+		// The experiment agent measured the winner; only a person ships it.
+		var ok bool
+		d, ok = a.promos.Draft(id)
+		if !ok || d.Status != engine.DraftApproved {
+			err = fmt.Errorf("draft %s is not approved", id)
+		} else {
+			ro, rok := a.rollouts.Get(id)
+			win, why := ro.WinAssessment(a.flagger.Config().WinThresholdPct)
+			if !rok || ro.ExperimentID == 0 || !win {
+				err = fmt.Errorf("no measured winner to ship for %s (status %q)", id, ro.Status)
+			} else {
+				runCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+				completed, cerr := a.flagger.CompleteExperiment(runCtx, ro.ExperimentID, ro.VariantID)
+				cancel()
+				if cerr != nil {
+					ro.Status = flags.StatusError
+					ro.Error = cerr.Error()
+					_ = a.rollouts.Put(ro)
+					err = fmt.Errorf("complete experiment: %w", cerr)
+				} else {
+					ro.Status = flags.StatusShipped
+					ro.ShippedAt = time.Now().UTC()
+					ro.Proposal = why
+					if completed != nil && completed.Status != "" {
+						ro.Status = flags.StatusShipped
+					}
+					_ = a.rollouts.Put(ro)
+					log.Printf("experiment-agent gate passed: human shipped winner for %s — experiment %d completed with rollout_decision=variant (%d) on %s", id, ro.ExperimentID, ro.VariantID, ro.FlagName)
+				}
+			}
 		}
 	case "discard":
 		d, err = a.promos.Discard(id)

@@ -40,12 +40,18 @@ type Config struct {
 	ManagementToken      string
 	RolloutPercent       float64
 	CandidatePercent     float64
+	SimIdentities        int     // size of the labelled simulated cohort (0 = off); simulation is always labelled as such
+	WinThresholdPct      float64 // ship threshold on Flagsmith's candidate chance-to-win
 }
 
 func ConfigFromEnv() Config {
 	project, _ := strconv.Atoi(os.Getenv("FLAGSMITH_PROJECT_ID"))
 	rollout := percentEnv("FLAGSMITH_ROLLOUT_PERCENT", 20)
 	candidate := percentEnv("FLAGSMITH_CANDIDATE_PERCENT", 50)
+	sim, _ := strconv.Atoi(os.Getenv("FLAGSMITH_SIM_IDENTITIES"))
+	if sim <= 0 {
+		sim = 600 // default simulated-cohort size; large enough to cross the 50/arm floor at 20% enrolment
+	}
 	apiURL := envOr("FLAGSMITH_API_URL", "https://api.flagsmith.com")
 	evaluationFallback := "https://edge.api.flagsmith.com"
 	if os.Getenv("FLAGSMITH_API_URL") != "" {
@@ -64,6 +70,8 @@ func ConfigFromEnv() Config {
 		ManagementToken:      firstEnv("FLAGSMITH_API_TOKEN", "FLAGSMITH_API_KEY"),
 		RolloutPercent:       rollout,
 		CandidatePercent:     candidate,
+		SimIdentities:        sim,
+		WinThresholdPct:      percentEnv("FLAGSMITH_WIN_THRESHOLD_PCT", 95),
 	}
 }
 
@@ -419,6 +427,22 @@ func (c *Client) startExperiment(ctx context.Context, id int) error {
 	return c.do(ctx, http.MethodPost, c.managementURL(path), map[string]any{}, nil, true)
 }
 
+// CompleteExperiment ends a running experiment with a rollout decision: the
+// chosen variant is set to 100% on the environment default of the same flag
+// and the experiment's live split override is removed (Flagsmith's Round 04,
+// "ship the winner with the same flag"). A feature PATCH is deliberately not
+// used — it would leave the experiment's split in place and keep serving
+// control to part of the traffic.
+func (c *Client) CompleteExperiment(ctx context.Context, experimentID, variantID int) (*Experiment, error) {
+	path := fmt.Sprintf("/api/v1/environments/%s/experiments/%d/complete/", url.PathEscape(c.cfg.EnvironmentKey), experimentID)
+	body := map[string]any{"rollout_decision": "variant", "rollout_variant": variantID}
+	var out Experiment
+	if err := c.do(ctx, http.MethodPost, c.managementURL(path), body, &out, true); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ProvisionedExperiment is the complete remote experiment topology plus the
 // metric ids needed to interpret the asymmetric results payload later.
 type ProvisionedExperiment struct {
@@ -569,6 +593,10 @@ func (e Event) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// eventBatchSize caps each ingestion POST so a simulated cohort (hundreds of
+// identities, several events each) stays within request-size limits.
+const eventBatchSize = 100
+
 func (c *Client) SendEvents(ctx context.Context, events []Event) error {
 	if len(events) == 0 {
 		return nil
@@ -586,12 +614,18 @@ func (c *Client) SendEvents(ctx context.Context, events []Event) error {
 			Error string `json:"error"`
 		} `json:"rejected"`
 	}
-	if err := c.do(ctx, http.MethodPost, c.eventsURL(), map[string]any{"events": events}, &batch, false); err != nil {
-		return err
-	}
-	if len(batch.Rejected) > 0 {
-		first := batch.Rejected[0]
-		return fmt.Errorf("flagsmith rejected %d experiment events (first index %d: %s)", len(batch.Rejected), first.Index, first.Error)
+	for start := 0; start < len(events); start += eventBatchSize {
+		end := start + eventBatchSize
+		if end > len(events) {
+			end = len(events)
+		}
+		if err := c.do(ctx, http.MethodPost, c.eventsURL(), map[string]any{"events": events[start:end]}, &batch, false); err != nil {
+			return err
+		}
+		if len(batch.Rejected) > 0 {
+			first := batch.Rejected[0]
+			return fmt.Errorf("flagsmith rejected %d experiment events (first index %d: %s)", len(batch.Rejected), first.Index, first.Error)
+		}
 	}
 	return nil
 }
@@ -600,10 +634,31 @@ func (c *Client) SendEvents(ctx context.Context, events []Event) error {
 // beta API does not use the legacy trait-analytics shape: it returns aggregate
 // sufficient statistics per metric plus inference against control.
 type Results struct {
-	SRMPValue float64        `json:"srm_p_value"`
-	Metrics   []MetricResult `json:"metrics"`
-	AsOf      string         `json:"-"`
-	Final     bool           `json:"-"`
+	SRMPValue  float64        `json:"srm_p_value"`
+	Metrics    []MetricResult `json:"metrics"`
+	AsOf       string         `json:"-"`
+	Final      bool           `json:"-"`
+	SRMPresent bool           `json:"-"` // false when the warehouse returned srm_p_value: null
+}
+
+func (r *Results) UnmarshalJSON(data []byte) error {
+	type alias Results
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*r = Results(a)
+	var probe struct {
+		SRM *float64 `json:"srm_p_value"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return err
+	}
+	r.SRMPresent = probe.SRM != nil
+	if probe.SRM != nil {
+		r.SRMPValue = *probe.SRM
+	}
+	return nil
 }
 
 type MetricResult struct {

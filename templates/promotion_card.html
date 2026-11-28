@@ -56,7 +56,7 @@
       <code>{{.Rollout.FlagName}}</code> · {{printf "%.0f" .Rollout.RolloutPercent}}% rollout · {{printf "%.0f" .Rollout.CandidatePercent}}% candidate inside enrolled traffic
       {{if .Rollout.DashboardURL}}· <a href="{{.Rollout.DashboardURL}}" target="_blank" rel="noopener" data-testid="flagsmith-dashboard">Flagsmith dashboard</a>{{end}}</p>
     {{$s := .Rollout.Summary}}
-    <p class="muted" data-testid="rollout-replay-summary">Shadow replay: {{$s.Enrolled}}/{{$s.Replayed}} labelled decisions enrolled · {{$s.ExposureSent}} exposures sent{{if $s.Errors}} · {{$s.Errors}} fallback/errors{{end}}</p>
+    <p class="muted" data-testid="rollout-replay-summary">Shadow replay: {{$s.Enrolled}}/{{$s.Replayed}} decisions enrolled · {{$s.ExposureSent}} exposures sent{{if .Rollout.Simulated}} · {{.Rollout.Simulated}} simulated identities (labelled simulation, not live traffic){{end}}{{if $s.Errors}} · {{$s.Errors}} fallback/errors{{end}}</p>
     <table class="rollout-table" data-testid="rollout-variant-summary">
       <thead><tr><th>Variant</th><th>Decisions</th><th>Human-aligned</th><th>Policy violations</th></tr></thead>
       <tbody>
@@ -66,9 +66,15 @@
     </table>
     {{if .Rollout.Results}}
     <p class="muted" data-testid="rollout-results">Flagsmith warehouse results{{if .Rollout.Results.AsOf}} as of {{.Rollout.Results.AsOf}}{{end}}:
-      {{if .Rollout.CandidateWinOK}}candidate win probability {{printf "%.1f" .Rollout.CandidateWinPct}}%{{else}}collecting enough post-exposure conversions for inference{{end}}{{if .Rollout.Results.SRMPValue}} · SRM p={{printf "%.4f" .Rollout.Results.SRMPValue}}{{end}}</p>
+      {{if .Rollout.CandidateWinOK}}candidate win probability {{printf "%.1f" .Rollout.CandidateWinPct}}%{{else}}collecting enough post-exposure conversions for inference{{end}}{{if .Rollout.Results.SRMPresent}} · SRM p={{printf "%.4f" .Rollout.Results.SRMPValue}}{{end}}</p>
     {{else}}
     <p class="muted" data-testid="rollout-results-pending">Warehouse significance is pending; local replay counts above are the immediate audit evidence.</p>
+    {{end}}
+    {{if eq .Rollout.Status "winner_pending_approval"}}
+    <p data-testid="winner-pending"><span class="attest-badge attest-ok">WINNER READY</span> The experiment agent measured: {{.Rollout.Proposal}}. It stops here — a human must approve the rollout.</p>
+    <button hx-post="/promotions/{{.Draft.ID}}/ship" hx-target="#draft-card-{{.Draft.ID}}" hx-swap="outerHTML" data-testid="ship-winner" class="btn btn-accept">Ship winner — roll candidate to 100% on this flag (human approval)</button>
+    {{else if eq .Rollout.Status "shipped"}}
+    <p data-testid="rollout-shipped"><span class="attest-badge attest-ok">SHIPPED</span> Candidate rolled to 100% on <code>{{.Rollout.FlagName}}</code> via Flagsmith experiment completion (rollout_decision=variant){{if .Rollout.ShippedAt}} at {{.Rollout.ShippedAt.Format "2006-01-02 15:04 UTC"}}{{end}}. {{.Rollout.Proposal}}</p>
     {{end}}
     {{if .Rollout.Rows}}
     <details class="rollout-details" data-testid="rollout-rows"><summary>Replay rows</summary>
@@ -80,6 +86,9 @@
     {{if .Rollout.Error}}<p class="muted" data-testid="rollout-warning">{{.Rollout.Error}}</p>{{end}}
     {{end}}
     <button hx-post="/promotions/{{.Draft.ID}}/experiment" hx-target="#draft-card-{{.Draft.ID}}" hx-swap="outerHTML" data-testid="rollout-retry" class="btn">Retry rollout / refresh results</button>
+    {{if and (eq .Rollout.Status "running") (not .Rollout.Simulated)}}
+    <button hx-post="/promotions/{{.Draft.ID}}/simulate" hx-target="#draft-card-{{.Draft.ID}}" hx-swap="outerHTML" data-testid="rollout-simulate" class="btn">Run simulated cohort — cross Flagsmith's 50/arm inference floor</button>
+    {{end}}
   </div>
   <div class="patch-block" data-testid="draft-patch">
     <p class="muted">Patch ready — download it, then apply on the agent host:</p>
