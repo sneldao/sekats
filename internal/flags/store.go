@@ -21,6 +21,7 @@ const (
 	// candidate variant was rolled to 100% on the same flag.
 	StatusWinnerPending = "winner_pending_approval"
 	StatusShipped       = "shipped"
+	StatusRetired = "retired"
 )
 
 // Rollout is sekats' durable local projection of a Flagsmith experiment. It
@@ -47,6 +48,7 @@ type Rollout struct {
 	Simulated         int           `json:"simulated,omitempty"` // simulated identities replayed (labelled simulation, never live traffic)
 	Proposal          string        `json:"proposal,omitempty"`  // agent's win assessment / ship proposal awaiting human approval
 	ShippedAt         time.Time     `json:"shipped_at,omitempty"`
+	RetiredAt  time.Time `json:"retired_at,omitempty"`
 	CreatedAt         time.Time     `json:"created_at"`
 	UpdatedAt         time.Time     `json:"updated_at"`
 }

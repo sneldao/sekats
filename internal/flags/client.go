@@ -436,8 +436,19 @@ func (c *Client) startExperiment(ctx context.Context, id int) error {
 // used — it would leave the experiment's split in place and keep serving
 // control to part of the traffic.
 func (c *Client) CompleteExperiment(ctx context.Context, experimentID, variantID int) (*Experiment, error) {
+	return c.CompleteExperimentDecision(ctx, experimentID, "variant", variantID)
+}
+
+// CompleteExperimentDecision completes with an explicit rollout decision —
+// "variant" ships the winning variant to 100%; "control" retires the
+// candidate and rolls control out to everyone (the honest end of a lost
+// experiment: the flag itself reverts).
+func (c *Client) CompleteExperimentDecision(ctx context.Context, experimentID int, decision string, variantID int) (*Experiment, error) {
 	path := fmt.Sprintf("/api/v1/environments/%s/experiments/%d/complete/", url.PathEscape(c.cfg.EnvironmentKey), experimentID)
-	body := map[string]any{"rollout_decision": "variant", "rollout_variant": variantID}
+	body := map[string]any{"rollout_decision": decision}
+	if decision == "variant" {
+		body["rollout_variant"] = variantID
+	}
 	var out Experiment
 	if err := c.do(ctx, http.MethodPost, c.managementURL(path), body, &out, true); err != nil {
 		return nil, err

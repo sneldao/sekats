@@ -94,6 +94,10 @@ func main() {
 		if err := ship(ctx, client, store, *draftID, *poll, *pollEvery); err != nil {
 			log.Fatal(err)
 		}
+	case "retire":
+		if err := retire(ctx, client, store, *draftID); err != nil {
+			log.Fatal(err)
+		}
 	case "status":
 		r, ok := store.Get(*draftID)
 		if !ok {
@@ -354,4 +358,33 @@ func defaultEnvFile() string {
 		return filepath.Join("data", "state", "flagsmith.env")
 	}
 	return ""
+}
+
+// retire is the human decision at the end of a lost experiment: complete with
+// rollout_decision=control so the candidate is retired and control serves
+// everyone on the same flag. It requires the measurement to actually be in —
+// retiring blind is exactly the binary-approval mistake the loop replaces.
+func retire(ctx context.Context, client *flags.Client, store *flags.Store, draftID string) error {
+	r, ok := store.Get(draftID)
+	if !ok {
+		return fmt.Errorf("no rollout state for %s — run first", draftID)
+	}
+	refresh(ctx, client, &r)
+	if !r.CandidateWinOK {
+		return fmt.Errorf("warehouse inference not available yet — refusing to retire blind")
+	}
+	if r.CandidateWinPct >= client.Config().WinThresholdPct {
+		return fmt.Errorf("candidate win probability %.1f%% meets the ship threshold — use ship, not retire", r.CandidateWinPct)
+	}
+	if _, err := client.CompleteExperimentDecision(ctx, r.ExperimentID, "control", r.VariantID); err != nil {
+		return fmt.Errorf("complete experiment: %w", err)
+	}
+	r.Status = flags.StatusRetired
+	r.RetiredAt = time.Now().UTC()
+	r.Proposal = fmt.Sprintf("candidate retired: win probability %.1f%% below threshold — control rolls out to everyone", r.CandidateWinPct)
+	if err := store.Put(r); err != nil {
+		return err
+	}
+	fmt.Printf("retired: experiment %d completed with rollout_decision=control — candidate retired, control serves 100%% on %s\n", r.ExperimentID, r.FlagName)
+	return nil
 }
