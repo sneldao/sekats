@@ -209,6 +209,28 @@ needed. Other env vars:
 
 ## Flagsmith graduated rollouts
 
+Sekats composes with the official Flagsmith agent tooling rather than
+competing with it. The [Flagsmith CLI](https://github.com/Flagsmith/flagsmith-cli)
+and its agent skills cover flags, segments and environments; what they
+deliberately do not expose as commands is the experiment lifecycle —
+creating metrics, starting an experiment, reading Bayesian results, and
+completing it with a rollout decision. That lifecycle is exactly what sekats
+adds, in two forms:
+
+- `cmd/flagctl` — a standalone CLI (`run`/`ship`/`status`) driving the full
+  provision → replay → poll → propose → human-ship loop over any labelled
+  decision JSONL, independent of the poker fixtures.
+- `skills/flagsmith-prove-it-works/SKILL.md` — a coding-agent skill for the
+  same loop built entirely on the official Flagsmith CLI (using its `api`
+  escape hatch for the experiment endpoints), with explicit human gates and
+  token-discipline guidance. Reusable as-is in any agent that reads agent
+  skills.
+
+The rollout gate is real, not decorative: once a draft has a Flagsmith
+rollout, `GET /promotions/{id}/patch` evaluates the live flag and only serves
+the candidate policy patch when the flag itself serves `candidate` — approval
+is not rollout, and the gate fails closed when Flagsmith is unreachable.
+
 Sekats uses the Flagsmith Management API directly rather than the MCP server
 because experiment creation/start requires the API lifecycle. Minimal cloud
 setup:

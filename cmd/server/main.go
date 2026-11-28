@@ -1056,6 +1056,37 @@ func (a *app) handlePromotions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// patchGateOpen decides whether the candidate policy patch may be downloaded
+// for a draft. This is the point where the flag stops being decoration: once
+// a draft has a Flagsmith rollout, the experiment's outcome — not the human
+// approval alone — governs whether the agent's policy change is served.
+//
+// Rules: no rollout for the draft means the legacy pre-flag path and the
+// patch is served. With a rollout, the live flag evaluation decides: the
+// candidate variant opens the gate, anything else closes it. Evaluation
+// failure closes the gate — a rollout gate must fail closed, never open.
+func (a *app) patchGateOpen(ctx context.Context, draftID string) (bool, string) {
+	if a.rollouts == nil || a.flagger == nil {
+		return true, ""
+	}
+	r, ok := a.rollouts.Get(draftID)
+	if !ok || r.FlagName == "" {
+		return true, ""
+	}
+	eval, err := a.flagger.Evaluate(ctx, r.FlagName, "agent-policy-patcher")
+	if err != nil {
+		return false, fmt.Sprintf("rollout gate closed: cannot evaluate %s (%v) — a rollout gate fails closed, retry when Flagsmith is reachable", r.FlagName, err)
+	}
+	if eval.Variant == flags.Candidate || eval.Value == flags.Candidate {
+		return true, ""
+	}
+	state := "the experiment is still measuring"
+	if r.Status == flags.StatusShipped {
+		state = "the experiment concluded without the candidate earning rollout"
+	}
+	return false, fmt.Sprintf("rollout gate closed: %s serves %q to the policy patcher — %s. The candidate patch is only served when the flag says candidate; approval is not rollout.", r.FlagName, eval.Value, state)
+}
+
 // handlePromotionAction handles POST /promotions/{id}/approve,
 // POST /promotions/{id}/discard, POST /promotions/{id}/attest (retry an
 // on-chain anchor) — all returning the updated draft card for an htmx
@@ -1083,6 +1114,10 @@ func (a *app) handlePromotionAction(w http.ResponseWriter, r *http.Request) {
 		}
 		switch parts[2] {
 		case "patch":
+			if open, reason := a.patchGateOpen(r.Context(), id); !open {
+				http.Error(w, reason, http.StatusConflict)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Content-Disposition", `attachment; filename="`+id+`.policy-patch.json"`)
 			enc := json.NewEncoder(w)
