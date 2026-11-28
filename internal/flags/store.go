@@ -113,9 +113,10 @@ func (s *ReplaySummary) Merge(o ReplaySummary) {
 // JSON rather than a database so operator evidence remains inspectable and
 // portable in the hackathon demo.
 type Store struct {
-	path string
-	mu   sync.Mutex
-	rows map[string]Rollout
+	path  string
+	mu    sync.Mutex
+	rows  map[string]Rollout
+	dirty map[string]bool // keys this process actually wrote — only they may overlay disk
 }
 
 func NewStore(path string) *Store {
@@ -173,6 +174,10 @@ func (s *Store) Put(r Rollout) error {
 		r.Summary = emptySummary()
 	}
 	s.rows[r.DraftID] = r
+	if s.dirty == nil {
+		s.dirty = map[string]bool{}
+	}
+	s.dirty[r.DraftID] = true
 	return s.writeLocked()
 }
 
@@ -180,7 +185,29 @@ func (s *Store) writeLocked() error {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
 		return err
 	}
-	raw, err := json.MarshalIndent(s.rows, "", "  ")
+	// Merge with whatever is on disk right now: concurrent flagctl processes
+	// each own one draft's key, and a whole-file overwrite of a stale
+	// in-memory map clobbers the other's result (observed in practice: a
+	// retired experiment flipping back to shipped). Only keys this process
+	// actually wrote may overlay disk; everything else yields to disk.
+	merged := s.rows
+	if existing, err := os.ReadFile(s.path); err == nil {
+		onDisk := map[string]Rollout{}
+		if json.Unmarshal(existing, &onDisk) == nil && len(onDisk) > 0 {
+			merged = map[string]Rollout{}
+			for k, v := range onDisk {
+				merged[k] = v
+			}
+			for k, v := range s.rows {
+				if s.dirty[k] {
+					merged[k] = v
+				} else if _, ok := merged[k]; !ok {
+					merged[k] = v
+				}
+			}
+		}
+	}
+	raw, err := json.MarshalIndent(merged, "", "  ")
 	if err != nil {
 		return err
 	}
