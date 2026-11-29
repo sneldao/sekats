@@ -3,7 +3,7 @@
 > **TGGLEWARS (Nov 26–29, 2026):** this repo is the Track 02 entry for the
 > WeMakeDevs × Flagsmith hackathon — plan and implementation status in
 > [`docs/TGGLEWARS.md`](docs/TGGLEWARS.md). Demo video (unlisted):
-> [“rollout is a decision” (2m40)](https://youtu.be/IWDhhErbneU); earlier cut
+> [“approval is not rollout” (2m58)](https://youtu.be/n1hDpVVCe9w); earlier cut
 > [“approval is not rollout” (2m31)](https://youtu.be/tBcYZF7pmno).
 
 **You can't `assertEquals` an agent.**
